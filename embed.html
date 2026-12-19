@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <title>Metrolist TV — Reproductor Embed</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0a0c12;
+      color: #e8ecf4;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    #player-wrap {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      background: #000;
+    }
+    #yt-player {
+      width: 100%;
+      height: 100%;
+      border: 0;
+    }
+    #status {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      text-align: center;
+      font-size: 16px;
+      color: #aab3c5;
+      pointer-events: none;
+    }
+    #status.hidden { display: none; }
+    #status.error { color: #ff7b86; }
+  </style>
+</head>
+<body>
+  <div id="player-wrap">
+    <div id="yt-player"></div>
+  </div>
+  <div id="status">Cargando reproductor…</div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var params = new URLSearchParams(window.location.search || "");
+      var initialVideoId = (params.get("v") || "").trim();
+      var autoplay = params.get("autoplay") !== "0";
+      var player = null;
+      var ready = false;
+      var pendingCmds = [];
+      var tickTimer = null;
+
+      var statusEl = document.getElementById("status");
+      function setStatus(msg, isErr) {
+        if (!statusEl) return;
+        if (!msg) {
+          statusEl.className = "hidden";
+          statusEl.textContent = "";
+        } else {
+          statusEl.className = isErr ? "error" : "";
+          statusEl.textContent = msg;
+        }
+      }
+
+      // Envía mensajes al padre (app Tizen) en el mismo formato que la API iframe de YouTube.
+      function postParent(payload) {
+        try {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage(JSON.stringify(payload), "*");
+          }
+        } catch (_) {}
+      }
+
+      function startTick() {
+        if (tickTimer) return;
+        tickTimer = setInterval(function () {
+          if (!player || !ready) return;
+          try {
+            var cur = typeof player.getCurrentTime === "function" ? player.getCurrentTime() : 0;
+            var dur = typeof player.getDuration === "function" ? player.getDuration() : 0;
+            var st = typeof player.getPlayerState === "function" ? player.getPlayerState() : -1;
+            postParent({
+              event: "infoDelivery",
+              info: {
+                currentTime: isFinite(cur) ? cur : 0,
+                duration: isFinite(dur) ? dur : 0,
+                playerState: st
+              }
+            });
+          } catch (_) {}
+        }, 500);
+      }
+
+      function stopTick() {
+        if (tickTimer) {
+          clearInterval(tickTimer);
+          tickTimer = null;
+        }
+      }
+
+      function execCommand(func, args) {
+        if (!player || !ready) {
+          pendingCmds.push({ func: func, args: args });
+          return;
+        }
+        try {
+          if (typeof player[func] === "function") {
+            player[func].apply(player, Array.isArray(args) ? args : []);
+          }
+        } catch (_) {}
+      }
+
+      // Escucha órdenes desde Metrolist TV (soporta formato YouTube estándar)
+      window.addEventListener("message", function (ev) {
+        var msg = ev && ev.data;
+        if (typeof msg === "string") {
+          try { msg = JSON.parse(msg); } catch (_) { return; }
+        }
+        if (!msg || typeof msg !== "object") return;
+        if (msg.event === "listening") {
+          startTick();
+          return;
+        }
+        if ((msg.event === "command" || msg.metro === "cmd") && msg.func) {
+          execCommand(msg.func, msg.args || []);
+        }
+      });
+
+      function createPlayer(videoId) {
+        if (!videoId) {
+          setStatus("Metrolist TV Embed listo. Pasa ?v=VIDEO_ID en la URL.", false);
+          return;
+        }
+        player = new window.YT.Player("yt-player", {
+          videoId: videoId,
+          width: "100%",
+          height: "100%",
+          playerVars: {
+            autoplay: autoplay ? 1 : 0,
+            playsinline: 1,
+            rel: 0,
+            modestbranding: 1,
+            fs: 0,
+            iv_load_policy: 3,
+            origin: window.location.origin
+          },
+          events: {
+            onReady: function () {
+              ready = true;
+              setStatus("", false);
+              postParent({ event: "onReady" });
+              if (autoplay) {
+                try { player.playVideo(); } catch (_) {}
+              }
+              while (pendingCmds.length) {
+                var c = pendingCmds.shift();
+                execCommand(c.func, c.args);
+              }
+              startTick();
+            },
+            onStateChange: function (e) {
+              if (e.data === 1) setStatus("", false);
+              postParent({ event: "onStateChange", info: e.data });
+            },
+            onError: function (e) {
+              var code = e && e.data;
+              var txt = code === 153
+                ? "Error 153: YouTube rechazó el Referer."
+                : (code === 150 || code === 101
+                  ? "Error " + code + ": este video no permite reproducción embebida."
+                  : "Error de reproducción: " + code);
+              setStatus(txt, true);
+              postParent({ event: "onError", info: code });
+            }
+          }
+        });
+      }
+
+      window.onYouTubeIframeAPIReady = function () {
+        createPlayer(initialVideoId);
+      };
+
+      var tag = document.createElement("script");
+      tag.src = "https://www.youtube.com/iframe_api";
+      tag.onerror = function () {
+        setStatus("No se pudo cargar YouTube IFrame API.", true);
+        postParent({ event: "onError", info: "api_load_failed" });
+      };
+      document.head.appendChild(tag);
+
+      window.addEventListener("beforeunload", stopTick);
+    })();
+  </script>
+</body>
+</html>
